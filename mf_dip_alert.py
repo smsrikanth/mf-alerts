@@ -11,6 +11,7 @@ Setup:
 
 Exit codes: 0 = all schemes processed, 1 = at least one scheme failed.
 """
+
 import os
 import sys
 import json
@@ -25,7 +26,9 @@ import requests
 # Only "code" is required. See schemes.json for an example.
 SCHEMES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemes.json")
 
-DEFAULT_THRESHOLD = -5.0
+DEFAULT_THRESHOLD = os.environ.get(
+    "MF_DIP_THRESHOLD", "-5.0"
+)  # % drop to trigger alert
 DEFAULT_COOLDOWN_DAYS = 15
 WINDOWS = (7, 15, 30)
 RETRIES = 3
@@ -59,7 +62,7 @@ def load_schemes():
     schemes = []
     for i, item in enumerate(data, 1):
         if not isinstance(item, dict) or not item.get("code"):
-            log.error("schemes.json entry #%d skipped (needs a \"code\"): %r", i, item)
+            log.error('schemes.json entry #%d skipped (needs a "code"): %r', i, item)
             continue
         schemes.append(item)
     if not schemes:
@@ -121,7 +124,9 @@ def send_telegram(msg):
         with_retries(_post, "Telegram send")
     except requests.RequestException as e:
         status = getattr(getattr(e, "response", None), "status_code", "n/a")
-        raise AlertError(f"Telegram send failed (HTTP {status}, {type(e).__name__})") from None
+        raise AlertError(
+            f"Telegram send failed (HTTP {status}, {type(e).__name__})"
+        ) from None
 
 
 def fetch_navs(code):
@@ -161,14 +166,18 @@ def compute_drops(code, nav):
 
     age = (dt.date.today() - latest_date).days
     if age > 7:
-        raise DataError(f"[{code}] Latest NAV is {age} days old ({latest_date}); looks stale")
+        raise DataError(
+            f"[{code}] Latest NAV is {age} days old ({latest_date}); looks stale"
+        )
 
     def nav_on(days_ago):
         d = latest_date - dt.timedelta(days=days_ago)
         while d not in nav:
             d -= dt.timedelta(days=1)
             if d < earliest:
-                raise DataError(f"[{code}] Not enough history for a {days_ago}-day comparison")
+                raise DataError(
+                    f"[{code}] Not enough history for a {days_ago}-day comparison"
+                )
         return nav[d]
 
     drops = {}
@@ -187,8 +196,13 @@ def process_scheme(cfg, state):
 
     name, nav = fetch_navs(code)
     latest_date, latest, drops = compute_drops(code, nav)
-    log.info("%s | NAV %s (%s) | changes: %s", name, latest, latest_date,
-             {w: round(c, 2) for w, (_, c) in drops.items()})
+    log.info(
+        "%s | NAV %s (%s) | changes: %s",
+        name,
+        latest,
+        latest_date,
+        {w: round(c, 2) for w, (_, c) in drops.items()},
+    )
 
     hits = {w: v for w, v in drops.items() if v[1] <= threshold}
     if not hits:
@@ -200,13 +214,23 @@ def process_scheme(cfg, state):
         try:
             gap = (dt.date.today() - dt.date.fromisoformat(last)).days
             if gap < cooldown:
-                log.info("[%s] Trigger hit but in cooldown (%d/%d days).", code, gap, cooldown)
+                log.info(
+                    "[%s] Trigger hit but in cooldown (%d/%d days).",
+                    code,
+                    gap,
+                    cooldown,
+                )
                 return False
         except ValueError:
             log.warning("[%s] Bad date in state (%r), ignoring cooldown.", code, last)
 
-    lines = [f"{w}-day: {past:.4f} -> {latest:.4f} ({c:.1f}%)" for w, (past, c) in hits.items()]
-    msg = f"Dip alert: {name}\nCurrent NAV: {latest:.4f} ({latest_date})\n" + "\n".join(lines)
+    lines = [
+        f"{w}-day: {past:.4f} -> {latest:.4f} ({c:.1f}%)"
+        for w, (past, c) in hits.items()
+    ]
+    msg = f"Dip alert: {name}\nCurrent NAV: {latest:.4f} ({latest_date})\n" + "\n".join(
+        lines
+    )
     if buy_amount:
         msg += f"\nPlanned buy: Rs {buy_amount}"
 
@@ -235,8 +259,8 @@ def main():
         sys.exit(1)
 
     state = load_state()
-    failures = []        # all failures, for exit code
-    notifiable = []      # failures worth messaging about (not alert-delivery failures)
+    failures = []  # all failures, for exit code
+    notifiable = []  # failures worth messaging about (not alert-delivery failures)
 
     for cfg in schemes:
         code = str(cfg.get("code", "?"))
