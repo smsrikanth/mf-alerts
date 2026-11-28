@@ -1,0 +1,13 @@
+[
+    {"name": "Edelweiss Mid Cap", "code": "140228", "buy_amount": 10000},
+    {"name": "Parag Parikh Flexi Cap", "code": "122639", "buy_amount": 10000},
+    {"name": "WhiteOak Midcap", "code": "150584", "buy_amount": 10000},
+    {"name": "Invesco Small Cap", "code": "145137", "buy_amount": 10000},
+    {"name": "Bandhan Small Cap", "code": "147946", "buy_amount": 10000},
+    {"name": "Edelweiss Gold and Silver FoF", "code": "150581", "buy_amount": 10000},
+    {"name": "Zerodha Case MultiAsset Passive FoF", "code": "153757", "buy_amount": 10000},
+    {"name": "Motilal Oswal Arbitrage Fund", "code": "153187", "buy_amount": 10000},
+    {"name": "Edelweiss Nifty Next 50 Fund", "code": "150899", "buy_amount": 10000},
+    {"name": "Axis Liquid Fund", "code": "120389", "buy_amount": 10000},
+    {"name": "HDFC Flexi Cap Fund", "code": "118955", "buy_amount": 10000}
+  ]
