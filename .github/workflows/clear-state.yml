@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: mf-state          # same group as the alert workflow, so they never overlap
+  group: mf-state # same group as the alert workflow, so they never overlap
   cancel-in-progress: false
 
 jobs:
