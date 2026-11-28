@@ -26,9 +26,22 @@ import requests
 # Only "code" is required. See schemes.json for an example.
 SCHEMES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemes.json")
 
-DEFAULT_THRESHOLD = os.environ.get(
-    "MF_DIP_THRESHOLD", "-5.0"
-)  # % drop to trigger alert
+
+def _env_threshold(default=-5.0):
+    """MF_DIP_THRESHOLD env var, e.g. "5" or "-5" (both mean a 5% drop)."""
+    raw = os.environ.get("MF_DIP_THRESHOLD", "").strip()
+    if not raw:
+        return default
+    try:
+        return -abs(float(raw))
+    except ValueError:
+        logging.getLogger("mf_dip_alert").error(
+            "Invalid MF_DIP_THRESHOLD %r, using default %s", raw, default
+        )
+        return default
+
+
+DEFAULT_THRESHOLD = _env_threshold()
 DEFAULT_COOLDOWN_DAYS = 15
 WINDOWS = (7, 15, 30)
 RETRIES = 3
@@ -228,8 +241,11 @@ def process_scheme(cfg, state):
         f"{w}-day: {past:.4f} -> {latest:.4f} ({c:.1f}%)"
         for w, (past, c) in hits.items()
     ]
-    msg = f"Dip alert: {name}\nCurrent NAV: {latest:.4f} ({latest_date})\n" + "\n".join(
-        lines
+    msg = (
+        f"Dip alert: {name}\n"
+        f"Current NAV: {latest:.4f} ({latest_date})\n"
+        f"Threshold: {threshold:.1f}%\n"
+        +"\n".join(lines)
     )
     if buy_amount:
         msg += f"\nPlanned buy: Rs {buy_amount}"
