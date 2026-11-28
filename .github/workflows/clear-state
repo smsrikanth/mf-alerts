@@ -1,0 +1,55 @@
+name: Clear cooldown state
+
+on:
+  workflow_dispatch:
+    inputs:
+      code:
+        description: "Scheme code to reset (leave empty to reset ALL funds)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mf-state          # same group as the alert workflow, so they never overlap
+  cancel-in-progress: false
+
+jobs:
+  clear:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clear state
+        env:
+          CODE: ${{ inputs.code }}
+        run: |
+          python3 - << 'PY'
+          import json, os
+          code = os.environ.get("CODE", "").strip()
+          try:
+              with open("mf_state.json") as f:
+                  state = json.load(f)
+              if not isinstance(state, dict):
+                  state = {}
+          except (FileNotFoundError, json.JSONDecodeError):
+              state = {}
+          if code:
+              if state.pop(code, None) is None:
+                  print(f"No cooldown stored for {code}")
+              else:
+                  print(f"Cleared cooldown for {code}")
+          else:
+              print(f"Cleared all cooldowns ({len(state)} entries)")
+              state = {}
+          with open("mf_state.json", "w") as f:
+              json.dump(state, f)
+          PY
+
+      - name: Commit change
+        run: |
+          git config user.name "alert-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add mf_state.json
+          git diff --cached --quiet && echo "Nothing to commit" || (git commit -m "reset cooldown state" && git push)

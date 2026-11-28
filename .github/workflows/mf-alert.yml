@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write # needed to commit mf_state.json (cooldown memory)
 
+concurrency:
+  group: mf-state # shared with clear-state workflow, avoids push conflicts
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -23,7 +27,7 @@ jobs:
       - name: Run dip check
         run: python mf_dip_alert.py
         env:
-          MF_DIP_THRESHOLD: ${{ secrets.MF_DIP_THRESHOLD }}
+          MF_DIP_THRESHOLD: ${{ vars.MF_DIP_THRESHOLD }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
 
