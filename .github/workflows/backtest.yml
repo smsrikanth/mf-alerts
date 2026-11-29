@@ -1,0 +1,55 @@
+name: Backtest thresholds
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Alerts per year to aim for"
+        default: "3"
+      cooldown:
+        description: "Days between alerts"
+        default: "30"
+      windows:
+        description: "Windows in days, comma separated"
+        default: "60,90,180,365"
+      code:
+        description: "One scheme code (leave empty for all funds in schemes.json)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests
+
+      - name: Run backtest
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TARGET: ${{ inputs.target }}
+          COOLDOWN: ${{ inputs.cooldown }}
+          WINDOWS: ${{ inputs.windows }}
+          CODE: ${{ inputs.code }}
+        run: |
+          ARGS="--target $TARGET --cooldown $COOLDOWN --windows $WINDOWS --telegram"
+          if [ -n "$CODE" ]; then ARGS="$ARGS --code $CODE"; fi
+          python backtest_thresholds.py $ARGS
+
+      - name: Keep results file
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: suggested-thresholds
+          path: suggested_thresholds.json
+          if-no-files-found: ignore
