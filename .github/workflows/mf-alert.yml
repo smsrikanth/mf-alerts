@@ -2,7 +2,7 @@ name: MF dip alert
 
 on:
   schedule:
-    - cron: "*/5 * * * *" # 9:00 AM IST, Mon-Fri (GitHub cron runs in UTC)
+    - cron: "*/15 * * * *" # 9:00 AM IST, Mon-Fri (GitHub cron runs in UTC)
       timezone: "Asia/Kolkata"
   workflow_dispatch: # adds a "Run workflow" button for manual testing
 
