@@ -11,7 +11,7 @@ on:
         default: "30"
       windows:
         description: "Windows in days, comma separated"
-        default: "60,90,180,365"
+        default: "7,15,30,60,90,180,365"
       code:
         description: "One scheme code (leave empty for all funds in schemes.json)"
         required: false
