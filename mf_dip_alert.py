@@ -3,6 +3,8 @@ Mutual fund dip alert for multiple schemes.
 For each scheme, checks NAV drop over 7/15/30 days and sends a Telegram alert
 if any drop >= threshold. Each scheme has its own cooldown.
 One scheme failing does not stop the others.
+After every run, a status summary of ALL schemes (alert sent / in cooldown /
+no trigger) is also sent to Telegram.
 
 Setup:
   pip install requests
@@ -46,7 +48,14 @@ DEFAULT_COOLDOWN_DAYS = 15
 WINDOWS = (7, 15, 30)
 RETRIES = 3
 BACKOFF_SECONDS = 5
+TELEGRAM_LIMIT = 3500  # Telegram max is 4096 chars; stay well under
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mf_state.json")
+
+STATUS_LABEL = {
+    "alert": "ALERT SENT",
+    "cooldown": "TRIGGERED, IN COOLDOWN",
+    "no_trigger": "No trigger",
+}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("mf_dip_alert")
@@ -201,7 +210,8 @@ def compute_drops(code, nav):
 
 
 def process_scheme(cfg, state):
-    """Returns True if an alert was sent. Raises DataError / AlertError on failure."""
+    """Returns a result dict (status: alert / cooldown / no_trigger).
+    Raises DataError / AlertError on failure."""
     code = str(cfg["code"])
     threshold = cfg.get("threshold", DEFAULT_THRESHOLD)
     cooldown = cfg.get("cooldown", DEFAULT_COOLDOWN_DAYS)
@@ -217,10 +227,21 @@ def process_scheme(cfg, state):
         {w: round(c, 2) for w, (_, c) in drops.items()},
     )
 
+    result = {
+        "code": code,
+        "name": cfg.get("name") or name,
+        "latest": latest,
+        "latest_date": latest_date,
+        "drops": drops,
+        "threshold": threshold,
+        "status": "no_trigger",
+        "note": "",
+    }
+
     hits = {w: v for w, v in drops.items() if v[1] <= threshold}
     if not hits:
         log.info("[%s] No trigger.", code)
-        return False
+        return result
 
     last = state.get(code)
     if last:
@@ -233,7 +254,9 @@ def process_scheme(cfg, state):
                     gap,
                     cooldown,
                 )
-                return False
+                result["status"] = "cooldown"
+                result["note"] = f"{gap}/{cooldown} days since last alert"
+                return result
         except ValueError:
             log.warning("[%s] Bad date in state (%r), ignoring cooldown.", code, last)
 
@@ -242,10 +265,9 @@ def process_scheme(cfg, state):
         for w, (past, c) in hits.items()
     ]
     msg = (
-        f"Dip alert: {name}\n"
+        f"Dip alert: {result['name']}\n"
         f"Current NAV: {latest:.4f} ({latest_date})\n"
-        f"Threshold: {threshold:.1f}%\n"
-        +"\n".join(lines)
+        f"Threshold: {threshold:.1f}%\n" + "\n".join(lines)
     )
     if buy_amount:
         msg += f"\nPlanned buy: Rs {buy_amount}"
@@ -255,7 +277,40 @@ def process_scheme(cfg, state):
 
     state[code] = dt.date.today().isoformat()
     save_state(state)
-    return True
+    result["status"] = "alert"
+    return result
+
+
+def build_summary(results):
+    """One status block per scheme, whether or not it triggered."""
+    lines = [f"MF check {dt.date.today()} ({len(results)} funds)"]
+    for r in results:
+        label = STATUS_LABEL[r["status"]]
+        if r["note"]:
+            label += f" ({r['note']})"
+        changes = " | ".join(f"{w}d {c:.1f}%" for w, (_, c) in r["drops"].items())
+        lines += [
+            "",
+            f"{r['name']}: {label}",
+            f"NAV {r['latest']:.4f} ({r['latest_date']}) | Threshold {r['threshold']:.1f}%",
+            changes,
+        ]
+    return "\n".join(lines)
+
+
+def split_message(text, limit=TELEGRAM_LIMIT):
+    """Split on blank lines so a long summary stays under Telegram's size limit."""
+    chunks, current = [], ""
+    for block in text.split("\n\n"):
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def notify_failure(errors):
@@ -277,11 +332,12 @@ def main():
     state = load_state()
     failures = []  # all failures, for exit code
     notifiable = []  # failures worth messaging about (not alert-delivery failures)
+    results = []  # successfully processed schemes, for the status summary
 
     for cfg in schemes:
         code = str(cfg.get("code", "?"))
         try:
-            process_scheme(cfg, state)
+            results.append(process_scheme(cfg, state))
         except DataError as e:
             log.error("%s", e)
             failures.append(str(e))
@@ -293,6 +349,16 @@ def main():
             log.exception("[%s] Unexpected error", code)
             failures.append(f"[{code}] unexpected: {type(e).__name__}")
             notifiable.append(f"[{code}] unexpected error: {type(e).__name__}")
+
+    # Status summary: sent every run, even with no trigger or in cooldown
+    if results:
+        try:
+            for chunk in split_message(build_summary(results)):
+                send_telegram(chunk)
+            log.info("Status summary sent.")
+        except AlertError as e:
+            log.error("Status summary not sent: %s", e)
+            failures.append(f"summary: {e}")
 
     if notifiable:
         notify_failure(notifiable)
