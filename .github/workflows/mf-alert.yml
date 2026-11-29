@@ -2,7 +2,7 @@ name: MF dip alert
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/15 * * * *" # test
   workflow_dispatch: # adds a "Run workflow" button for manual testing
 
 permissions:
