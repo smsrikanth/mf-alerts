@@ -24,8 +24,11 @@ import datetime as dt
 import requests
 
 # Schemes are read from schemes.json (same folder as this script).
-# Each entry: {"code": "120503", "buy_amount": 10000, "threshold": -5.0, "cooldown": 15}
-# Only "code" is required. See schemes.json for an example.
+# Each entry: {"code": "120503", "buy_amount": 10000, "cooldown": 30,
+#               "threshold": -5.0}                      <- one threshold, windows 7/15/30
+#   or          "thresholds": {"60": -6, "90": -8, "180": -10, "365": -12}  <- per window
+# Only "code" is required. If "thresholds" is given, ONLY those windows are checked
+# (add "7", "15", "30" keys too if you want the short windows as well).
 SCHEMES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemes.json")
 
 
@@ -45,7 +48,7 @@ def _env_threshold(default=-5.0):
 
 DEFAULT_THRESHOLD = _env_threshold()
 DEFAULT_COOLDOWN_DAYS = 15
-WINDOWS = (7, 15, 30, 60, 90, 180, 360)
+WINDOWS = (7, 15, 30)  # default windows when a scheme has no "thresholds"
 RETRIES = 3
 BACKOFF_SECONDS = 5
 TELEGRAM_LIMIT = 3500  # Telegram max is 4096 chars; stay well under
@@ -181,7 +184,36 @@ def fetch_navs(code):
     return name, nav
 
 
-def compute_drops(code, nav):
+def resolve_thresholds(cfg):
+    """Returns ({window_days: threshold_pct}, source).
+    Precedence: schemes.json "thresholds" (per window) > schemes.json "threshold"
+    (one value) > MF_DIP_THRESHOLD env var / built-in default (5%)."""
+    code = cfg.get("code", "?")
+    per_window = cfg.get("thresholds")
+    if per_window is not None:
+        if not isinstance(per_window, dict) or not per_window:
+            raise DataError(
+                f'[{code}] "thresholds" must be a non-empty object like {{"60": -6}}'
+            )
+        out = {}
+        for k, v in per_window.items():
+            try:
+                days = int(k)
+                if days <= 0:
+                    raise ValueError
+                out[days] = -abs(float(v))
+            except (TypeError, ValueError):
+                raise DataError(f"[{code}] bad thresholds entry {k!r}: {v!r}") from None
+        return dict(sorted(out.items())), "schemes.json thresholds"
+    source = "schemes.json threshold" if "threshold" in cfg else "env/default"
+    try:
+        t = -abs(float(cfg.get("threshold", DEFAULT_THRESHOLD)))
+    except (TypeError, ValueError):
+        raise DataError(f'[{code}] bad "threshold": {cfg.get("threshold")!r}') from None
+    return {w: t for w in WINDOWS}, source
+
+
+def compute_drops(code, nav, windows):
     latest_date = max(nav)
     latest = nav[latest_date]
     earliest = min(nav)
@@ -194,37 +226,46 @@ def compute_drops(code, nav):
 
     def nav_on(days_ago):
         d = latest_date - dt.timedelta(days=days_ago)
-        while d not in nav:
+        if d < earliest:
+            return None  # fund is younger than this window
+        while d not in nav:  # skip weekends/holidays
             d -= dt.timedelta(days=1)
-            if d < earliest:
-                raise DataError(
-                    f"[{code}] Not enough history for a {days_ago}-day comparison"
-                )
         return nav[d]
 
-    drops = {}
-    for w in WINDOWS:
+    drops, skipped = {}, []
+    for w in sorted(windows):
         past = nav_on(w)
+        if past is None:
+            skipped.append(w)
+            continue
         drops[w] = (past, (latest / past - 1) * 100)  # (earlier NAV, % change)
-    return latest_date, latest, drops
+    if not drops:
+        raise DataError(
+            f"[{code}] Not enough NAV history for any window in {sorted(windows)}"
+        )
+    return latest_date, latest, drops, skipped
 
 
 def process_scheme(cfg, state):
     """Returns a result dict (status: alert / cooldown / no_trigger).
     Raises DataError / AlertError on failure."""
     code = str(cfg["code"])
-    threshold = cfg.get("threshold", DEFAULT_THRESHOLD)
+    thresholds, source = resolve_thresholds(cfg)  # {window_days: threshold_pct}
     cooldown = cfg.get("cooldown", DEFAULT_COOLDOWN_DAYS)
     buy_amount = cfg.get("buy_amount")
 
     name, nav = fetch_navs(code)
-    latest_date, latest, drops = compute_drops(code, nav)
+    latest_date, latest, drops, skipped = compute_drops(code, nav, list(thresholds))
+    if skipped:
+        log.warning("[%s] Skipped windows (history too short): %s", code, skipped)
     log.info(
-        "%s | NAV %s (%s) | changes: %s",
+        "%s | NAV %s (%s) | changes: %s | thresholds: %s [%s]",
         name,
         latest,
         latest_date,
         {w: round(c, 2) for w, (_, c) in drops.items()},
+        thresholds,
+        source,
     )
 
     result = {
@@ -233,12 +274,14 @@ def process_scheme(cfg, state):
         "latest": latest,
         "latest_date": latest_date,
         "drops": drops,
-        "threshold": threshold,
+        "thresholds": thresholds,
+        "source": source,
+        "skipped": skipped,
         "status": "no_trigger",
         "note": "",
     }
 
-    hits = {w: v for w, v in drops.items() if v[1] <= threshold}
+    hits = {w: v for w, v in drops.items() if v[1] <= thresholds[w]}
     if not hits:
         log.info("[%s] No trigger.", code)
         return result
@@ -261,13 +304,12 @@ def process_scheme(cfg, state):
             log.warning("[%s] Bad date in state (%r), ignoring cooldown.", code, last)
 
     lines = [
-        f"{w}-day: {past:.4f} -> {latest:.4f} ({c:.1f}%)"
+        f"{w}-day: {past:.4f} -> {latest:.4f} ({c:.1f}%, threshold {thresholds[w]:.1f}%)"
         for w, (past, c) in hits.items()
     ]
     msg = (
         f"Dip alert: {result['name']}\n"
-        f"Current NAV: {latest:.4f} ({latest_date})\n"
-        f"Threshold: {threshold:.1f}%\n" + "\n".join(lines)
+        f"Current NAV: {latest:.4f} ({latest_date})\n" + "\n".join(lines)
     )
     if buy_amount:
         msg += f"\nPlanned buy: Rs {buy_amount}"
@@ -288,11 +330,18 @@ def build_summary(results):
         label = STATUS_LABEL[r["status"]]
         if r["note"]:
             label += f" ({r['note']})"
-        changes = " | ".join(f"{w}d {c:.1f}%" for w, (_, c) in r["drops"].items())
+        changes = " | ".join(
+            f"{w}d {c:.1f}% (thr {r['thresholds'][w]:.1f}%)"
+            for w, (_, c) in r["drops"].items()
+        )
+        if r["skipped"]:
+            changes += " | n/a (short history): " + ", ".join(
+                f"{w}d" for w in r["skipped"]
+            )
         lines += [
             "",
             f"{r['name']}: {label}",
-            f"NAV {r['latest']:.4f} ({r['latest_date']}) | Threshold {r['threshold']:.1f}%",
+            f"NAV {r['latest']:.4f} ({r['latest_date']}) | thr from {r['source']}",
             changes,
         ]
     return "\n".join(lines)
