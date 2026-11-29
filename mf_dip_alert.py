@@ -1,223 +1,370 @@
 """
-Suggest dip thresholds per fund from its own NAV history.
+Mutual fund dip alert for multiple schemes.
+For each scheme, checks NAV drop over 7/15/30 days and sends a Telegram alert
+if any drop >= threshold. Each scheme has its own cooldown.
+One scheme failing does not stop the others.
+After every run, a status summary of ALL schemes (alert sent / in cooldown /
+no trigger) is also sent to Telegram.
 
-For each fund and window (default 60/90/180/365 days) it replays the history
-day by day, with your cooldown, and finds the least strict threshold that would
-have alerted about TARGET times a year or fewer. Past volatility does not
-guarantee future volatility, so treat the output as a starting point.
-
-Run locally (needs internet):
+Setup:
   pip install requests
-  python backtest_thresholds.py                  # all funds in schemes.json
-  python backtest_thresholds.py --code 122639    # one fund
-  python backtest_thresholds.py --target 2 --cooldown 45
-  python backtest_thresholds.py --telegram       # also send results to Telegram
-  python backtest_thresholds.py --apply          # write suggestions into schemes.json
-Writes suggested_thresholds.json next to this script.
+  export TG_TOKEN="<bot token from @BotFather>"
+  export TG_CHAT_ID="<your chat id>"
+
+Exit codes: 0 = all schemes processed, 1 = at least one scheme failed.
 """
+
 import os
 import sys
 import json
 import time
-import bisect
-import argparse
+import logging
 import datetime as dt
 
 import requests
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# Schemes are read from schemes.json (same folder as this script).
+# Each entry: {"code": "120503", "buy_amount": 10000, "threshold": -5.0, "cooldown": 15}
+# Only "code" is required. See schemes.json for an example.
+SCHEMES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemes.json")
 
 
-def fetch(code):
+def _env_threshold(default=-5.0):
+    """MF_DIP_THRESHOLD env var, e.g. "5" or "-5" (both mean a 5% drop)."""
+    raw = os.environ.get("MF_DIP_THRESHOLD", "").strip()
+    if not raw:
+        return default
+    try:
+        return -abs(float(raw))
+    except ValueError:
+        logging.getLogger("mf_dip_alert").error(
+            "Invalid MF_DIP_THRESHOLD %r, using default %s", raw, default
+        )
+        return default
+
+
+DEFAULT_THRESHOLD = _env_threshold()
+DEFAULT_COOLDOWN_DAYS = 15
+WINDOWS = (7, 15, 30, 60, 90, 180, 360)
+RETRIES = 3
+BACKOFF_SECONDS = 5
+TELEGRAM_LIMIT = 3500  # Telegram max is 4096 chars; stay well under
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mf_state.json")
+
+STATUS_LABEL = {
+    "alert": "ALERT SENT",
+    "cooldown": "TRIGGERED, IN COOLDOWN",
+    "no_trigger": "No trigger",
+}
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("mf_dip_alert")
+
+
+class DataError(Exception):
+    """NAV data missing, malformed or insufficient."""
+
+
+class AlertError(Exception):
+    """Alert could not be delivered."""
+
+
+def load_schemes():
+    try:
+        with open(SCHEMES_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        raise DataError(f"Schemes file not found: {SCHEMES_FILE}") from None
+    except (json.JSONDecodeError, OSError) as e:
+        raise DataError(f"Could not read schemes file: {e}") from None
+
+    if not isinstance(data, list) or not data:
+        raise DataError("schemes.json must be a non-empty JSON list")
+
+    schemes = []
+    for i, item in enumerate(data, 1):
+        if not isinstance(item, dict) or not item.get("code"):
+            log.error('schemes.json entry #%d skipped (needs a "code"): %r', i, item)
+            continue
+        schemes.append(item)
+    if not schemes:
+        raise DataError("No valid entries in schemes.json")
+    return schemes
+
+
+def with_retries(fn, what):
     last = None
-    for attempt in range(1, 4):
+    for attempt in range(1, RETRIES + 1):
         try:
-            r = requests.get(f"https://api.mfapi.in/mf/{code}", timeout=30)
-            r.raise_for_status()
-            resp = r.json()
-            break
+            return fn()
         except (requests.RequestException, ValueError) as e:
             last = e
-            time.sleep(3 * attempt)
-    else:
-        raise RuntimeError(f"fetch failed for {code}: {last}")
+            log.warning("%s failed (attempt %d/%d): %s", what, attempt, RETRIES, e)
+            if attempt < RETRIES:
+                time.sleep(BACKOFF_SECONDS * attempt)
+    raise last
 
-    pts = {}
-    for d in resp.get("data") or []:
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            state = json.load(f)
+            return state if isinstance(state, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, OSError) as e:
+        log.warning("Could not read state file, starting fresh: %s", e)
+        return {}
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, STATE_FILE)
+    except OSError as e:
+        log.error("Could not save state: %s", e)
+
+
+def send_telegram(msg):
+    token = os.environ.get("TG_TOKEN")
+    chat = os.environ.get("TG_CHAT_ID")
+    if not token or not chat:
+        raise AlertError("TG_TOKEN / TG_CHAT_ID environment variables are not set")
+
+    def _post():
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat, "text": msg},
+            timeout=15,
+        )
+        r.raise_for_status()
+        return r
+
+    try:
+        with_retries(_post, "Telegram send")
+    except requests.RequestException as e:
+        status = getattr(getattr(e, "response", None), "status_code", "n/a")
+        raise AlertError(
+            f"Telegram send failed (HTTP {status}, {type(e).__name__})"
+        ) from None
+
+
+def fetch_navs(code):
+    def _get():
+        r = requests.get(f"https://api.mfapi.in/mf/{code}", timeout=20)
+        r.raise_for_status()
+        return r.json()
+
+    try:
+        resp = with_retries(_get, f"NAV fetch {code}")
+    except (requests.RequestException, ValueError) as e:
+        raise DataError(f"[{code}] Could not fetch NAV data: {e}") from e
+
+    rows = resp.get("data") if isinstance(resp, dict) else None
+    if not rows:
+        raise DataError(f"[{code}] No NAV data returned (wrong scheme code?)")
+
+    nav = {}
+    for d in rows:
         try:
-            pts[dt.datetime.strptime(d["date"], "%d-%m-%Y").date()] = float(d["nav"])
+            day = dt.datetime.strptime(d["date"], "%d-%m-%Y").date()
+            nav[day] = float(d["nav"])
         except (KeyError, ValueError, TypeError):
             continue
-    if not pts:
-        raise RuntimeError(f"no NAV data for {code} (wrong code?)")
-    dates = sorted(pts)
-    name = (resp.get("meta") or {}).get("scheme_name", code)
-    return name, dates, [pts[d] for d in dates]
+
+    if not nav:
+        raise DataError(f"[{code}] NAV rows present but none could be parsed")
+
+    name = (resp.get("meta") or {}).get("scheme_name", f"Scheme {code}")
+    return name, nav
 
 
-def window_returns(dates, navs, w):
-    """[(date, pct change over the previous w days)] for every NAV date."""
-    out = []
-    for i, d in enumerate(dates):
-        target = d - dt.timedelta(days=w)
-        if target < dates[0]:
-            continue
-        j = bisect.bisect_right(dates, target) - 1
-        out.append((d, (navs[i] / navs[j] - 1) * 100))
-    return out
+def compute_drops(code, nav):
+    latest_date = max(nav)
+    latest = nav[latest_date]
+    earliest = min(nav)
+
+    age = (dt.date.today() - latest_date).days
+    if age > 7:
+        raise DataError(
+            f"[{code}] Latest NAV is {age} days old ({latest_date}); looks stale"
+        )
+
+    def nav_on(days_ago):
+        d = latest_date - dt.timedelta(days=days_ago)
+        while d not in nav:
+            d -= dt.timedelta(days=1)
+            if d < earliest:
+                raise DataError(
+                    f"[{code}] Not enough history for a {days_ago}-day comparison"
+                )
+        return nav[d]
+
+    drops = {}
+    for w in WINDOWS:
+        past = nav_on(w)
+        drops[w] = (past, (latest / past - 1) * 100)  # (earlier NAV, % change)
+    return latest_date, latest, drops
 
 
-def count_alerts(rets, thr, cooldown):
-    n, last = 0, None
-    for d, r in rets:
-        if r <= thr and (last is None or (d - last).days >= cooldown):
-            n += 1
-            last = d
-    return n
+def process_scheme(cfg, state):
+    """Returns a result dict (status: alert / cooldown / no_trigger).
+    Raises DataError / AlertError on failure."""
+    code = str(cfg["code"])
+    threshold = cfg.get("threshold", DEFAULT_THRESHOLD)
+    cooldown = cfg.get("cooldown", DEFAULT_COOLDOWN_DAYS)
+    buy_amount = cfg.get("buy_amount")
 
+    name, nav = fetch_navs(code)
+    latest_date, latest, drops = compute_drops(code, nav)
+    log.info(
+        "%s | NAV %s (%s) | changes: %s",
+        name,
+        latest,
+        latest_date,
+        {w: round(c, 2) for w, (_, c) in drops.items()},
+    )
 
-def suggest(rets, target, cooldown):
-    """Least strict threshold (closest to 0) with <= target alerts/year."""
-    years = (rets[-1][0] - rets[0][0]).days / 365.25
-    if years < 1:
-        return None
-    thr = -1.0
-    while thr >= -80:
-        n = count_alerts(rets, thr, cooldown)
-        if n / years <= target:
-            return thr, n / years, years
-        thr -= 0.5
-    return None
+    result = {
+        "code": code,
+        "name": cfg.get("name") or name,
+        "latest": latest,
+        "latest_date": latest_date,
+        "drops": drops,
+        "threshold": threshold,
+        "status": "no_trigger",
+        "note": "",
+    }
 
+    hits = {w: v for w, v in drops.items() if v[1] <= threshold}
+    if not hits:
+        log.info("[%s] No trigger.", code)
+        return result
 
-def apply_to_schemes(path, suggestions):
-    """Merge suggested thresholds into schemes.json. Other fields are untouched, and
-    windows with no suggestion (e.g. history too short) keep their existing value."""
-    with open(path) as f:
-        data = json.load(f)
-    changed = []
-    for entry in data:
-        code = str(entry.get("code", ""))
-        if code in suggestions:
-            merged = {str(int(k)): v for k, v in (entry.get("thresholds") or {}).items()}
-            merged.update(suggestions[code]["thresholds"])
-            entry["thresholds"] = dict(sorted(merged.items(), key=lambda kv: int(kv[0])))
-            changed.append(code)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
-    return changed
-
-
-LINES = []  # everything printed, so it can also be sent to Telegram
-
-
-def say(text=""):
-    print(text)
-    LINES.append(text)
-
-
-def send_telegram(text):
-    """Send text to Telegram in chunks under the 4096-char limit. Never prints the token."""
-    token, chat = os.environ.get("TG_TOKEN"), os.environ.get("TG_CHAT_ID")
-    if not token or not chat:
-        raise RuntimeError("TG_TOKEN / TG_CHAT_ID not set")
-    chunks, cur = [], ""
-    for line in text.split("\n"):
-        if len(cur) + len(line) + 1 > 3500 and cur:
-            chunks.append(cur)
-            cur = ""
-        cur += line + "\n"
-    if cur.strip():
-        chunks.append(cur)
-    for c in chunks:
+    last = state.get(code)
+    if last:
         try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat, "text": c},
-                timeout=15,
-            )
-            r.raise_for_status()
-        except requests.RequestException as e:
-            status = getattr(getattr(e, "response", None), "status_code", "n/a")
-            raise RuntimeError(f"Telegram send failed (HTTP {status})") from None
+            gap = (dt.date.today() - dt.date.fromisoformat(last)).days
+            if gap < cooldown:
+                log.info(
+                    "[%s] Trigger hit but in cooldown (%d/%d days).",
+                    code,
+                    gap,
+                    cooldown,
+                )
+                result["status"] = "cooldown"
+                result["note"] = f"{gap}/{cooldown} days since last alert"
+                return result
+        except ValueError:
+            log.warning("[%s] Bad date in state (%r), ignoring cooldown.", code, last)
+
+    lines = [
+        f"{w}-day: {past:.4f} -> {latest:.4f} ({c:.1f}%)"
+        for w, (past, c) in hits.items()
+    ]
+    msg = (
+        f"Dip alert: {result['name']}\n"
+        f"Current NAV: {latest:.4f} ({latest_date})\n"
+        f"Threshold: {threshold:.1f}%\n" + "\n".join(lines)
+    )
+    if buy_amount:
+        msg += f"\nPlanned buy: Rs {buy_amount}"
+
+    send_telegram(msg)  # failure raises -> state not updated -> retried next run
+    log.info("[%s] Alert sent.", code)
+
+    state[code] = dt.date.today().isoformat()
+    save_state(state)
+    result["status"] = "alert"
+    return result
+
+
+def build_summary(results):
+    """One status block per scheme, whether or not it triggered."""
+    lines = [f"MF check {dt.date.today()} ({len(results)} funds)"]
+    for r in results:
+        label = STATUS_LABEL[r["status"]]
+        if r["note"]:
+            label += f" ({r['note']})"
+        changes = " | ".join(f"{w}d {c:.1f}%" for w, (_, c) in r["drops"].items())
+        lines += [
+            "",
+            f"{r['name']}: {label}",
+            f"NAV {r['latest']:.4f} ({r['latest_date']}) | Threshold {r['threshold']:.1f}%",
+            changes,
+        ]
+    return "\n".join(lines)
+
+
+def split_message(text, limit=TELEGRAM_LIMIT):
+    """Split on blank lines so a long summary stays under Telegram's size limit."""
+    chunks, current = [], ""
+    for block in text.split("\n\n"):
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def notify_failure(errors):
+    """Best effort: one summary message for all failures. Never raises."""
+    try:
+        send_telegram("MF dip alert FAILURES:\n" + "\n".join(errors))
+    except Exception as e:
+        log.error("Could not send failure notice either: %s", e)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--schemes", default=os.path.join(HERE, "schemes.json"))
-    ap.add_argument("--code", help="test a single scheme code instead of schemes.json")
-    ap.add_argument("--windows", default="60,90,180,365")
-    ap.add_argument("--target", type=float, default=3.0, help="alerts per year (default 3)")
-    ap.add_argument("--cooldown", type=int, default=30, help="days between alerts (default 30)")
-    ap.add_argument("--apply", action="store_true",
-                    help="write the suggested thresholds into schemes.json")
-    ap.add_argument("--telegram", action="store_true", help="also send the results to Telegram")
-    args = ap.parse_args()
+    try:
+        schemes = load_schemes()
+    except DataError as e:
+        log.error("%s", e)
+        notify_failure([str(e)])
+        sys.exit(1)
 
-    windows = [int(x) for x in args.windows.split(",")]
-    if args.code:
-        funds = [{"code": args.code, "name": ""}]
-    else:
-        with open(args.schemes) as f:
-            funds = [x for x in json.load(f) if x.get("code")]
+    state = load_state()
+    failures = []  # all failures, for exit code
+    notifiable = []  # failures worth messaging about (not alert-delivery failures)
+    results = []  # successfully processed schemes, for the status summary
 
-    say(f"Backtest: target {args.target:g} alerts/yr, cooldown {args.cooldown}d, windows {windows}")
-    suggestions = {}
-    for fund in funds:
-        code = str(fund["code"])
+    for cfg in schemes:
+        code = str(cfg.get("code", "?"))
         try:
-            name, dates, navs = fetch(code)
-        except RuntimeError as e:
-            say(f"\n[{code}] {e}")
-            continue
-        label = fund.get("name") or name
-        span = (dates[-1] - dates[0]).days / 365.25
-        say(f"\n{label} ({code}) - {span:.1f} years of NAV history")
-        found = {}
-        for w in windows:
-            rets = window_returns(dates, navs, w)
-            res = suggest(rets, args.target, args.cooldown) if rets else None
-            if not res:
-                say(f"  {w:>3}d  not enough history")
-                continue
-            thr, per_year, years = res
-            worst = min(r for _, r in rets)
-            say(f"  {w:>3}d  suggested {thr:6.1f}%   ({per_year:.1f} alerts/yr)   worst ever {worst:6.1f}%")
-            found[str(w)] = thr
-        if found:
-            suggestions[code] = {"name": label, "thresholds": found}
-            say(f'  paste: "thresholds": {json.dumps(found)}')
-        if span < 3:
-            say("  note: under 3 years of history, treat as very rough")
+            results.append(process_scheme(cfg, state))
+        except DataError as e:
+            log.error("%s", e)
+            failures.append(str(e))
+            notifiable.append(str(e))
+        except AlertError as e:
+            log.error("[%s] %s", code, e)
+            failures.append(f"[{code}] {e}")
+        except Exception as e:
+            log.exception("[%s] Unexpected error", code)
+            failures.append(f"[{code}] unexpected: {type(e).__name__}")
+            notifiable.append(f"[{code}] unexpected error: {type(e).__name__}")
 
-    out = os.path.join(HERE, "suggested_thresholds.json")
-    with open(out, "w") as f:
-        json.dump(suggestions, f, indent=2)
-    say(f"\nSaved {out}")
-    say("Copy a fund's thresholds into its entry in schemes.json.")
-
-    if args.apply:
+    # Status summary: sent every run, even with no trigger or in cooldown
+    if results:
         try:
-            changed = apply_to_schemes(args.schemes, suggestions)
-            say(f"schemes.json updated for {len(changed)} funds: {', '.join(changed) or 'none'}")
-        except (OSError, ValueError, TypeError) as e:
-            say(f"ERROR: could not update {args.schemes}: {e}")
-            return 1
-    else:
-        say("schemes.json NOT changed (re-run with --apply to write these in).")
+            for chunk in split_message(build_summary(results)):
+                send_telegram(chunk)
+            log.info("Status summary sent.")
+        except AlertError as e:
+            log.error("Status summary not sent: %s", e)
+            failures.append(f"summary: {e}")
 
-    if args.telegram:
-        try:
-            send_telegram("\n".join(LINES))
-            print("Results sent to Telegram.")
-        except RuntimeError as e:
-            print(f"ERROR: {e}")
-            return 1
-    return 0 if suggestions else 1
+    if notifiable:
+        notify_failure(notifiable)
+    if failures:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
