@@ -12,6 +12,7 @@ Run locally (needs internet):
   python backtest_thresholds.py --code 122639    # one fund
   python backtest_thresholds.py --target 2 --cooldown 45
   python backtest_thresholds.py --telegram       # also send results to Telegram
+  python backtest_thresholds.py --apply          # write suggestions into schemes.json
 Writes suggested_thresholds.json next to this script.
 """
 import os
@@ -89,6 +90,27 @@ def suggest(rets, target, cooldown):
     return None
 
 
+def apply_to_schemes(path, suggestions):
+    """Merge suggested thresholds into schemes.json. Other fields are untouched, and
+    windows with no suggestion (e.g. history too short) keep their existing value."""
+    with open(path) as f:
+        data = json.load(f)
+    changed = []
+    for entry in data:
+        code = str(entry.get("code", ""))
+        if code in suggestions:
+            merged = {str(int(k)): v for k, v in (entry.get("thresholds") or {}).items()}
+            merged.update(suggestions[code]["thresholds"])
+            entry["thresholds"] = dict(sorted(merged.items(), key=lambda kv: int(kv[0])))
+            changed.append(code)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+    return changed
+
+
 LINES = []  # everything printed, so it can also be sent to Telegram
 
 
@@ -130,6 +152,8 @@ def main():
     ap.add_argument("--windows", default="60,90,180,365")
     ap.add_argument("--target", type=float, default=3.0, help="alerts per year (default 3)")
     ap.add_argument("--cooldown", type=int, default=30, help="days between alerts (default 30)")
+    ap.add_argument("--apply", action="store_true",
+                    help="write the suggested thresholds into schemes.json")
     ap.add_argument("--telegram", action="store_true", help="also send the results to Telegram")
     args = ap.parse_args()
 
@@ -174,6 +198,16 @@ def main():
         json.dump(suggestions, f, indent=2)
     say(f"\nSaved {out}")
     say("Copy a fund's thresholds into its entry in schemes.json.")
+
+    if args.apply:
+        try:
+            changed = apply_to_schemes(args.schemes, suggestions)
+            say(f"schemes.json updated for {len(changed)} funds: {', '.join(changed) or 'none'}")
+        except (OSError, ValueError, TypeError) as e:
+            say(f"ERROR: could not update {args.schemes}: {e}")
+            return 1
+    else:
+        say("schemes.json NOT changed (re-run with --apply to write these in).")
 
     if args.telegram:
         try:
