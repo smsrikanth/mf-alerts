@@ -230,15 +230,17 @@ def compute_drops(code, nav, windows):
             return None  # fund is younger than this window
         while d not in nav:  # skip weekends/holidays
             d -= dt.timedelta(days=1)
-        return nav[d]
+        return d, nav[d]  # the date actually used, and its NAV
 
     drops, skipped = {}, []
     for w in sorted(windows):
-        past = nav_on(w)
-        if past is None:
+        found = nav_on(w)
+        if found is None:
             skipped.append(w)
             continue
-        drops[w] = (past, (latest / past - 1) * 100)  # (earlier NAV, % change)
+        past_date, past = found
+        # (earlier NAV, % change, date of that earlier NAV)
+        drops[w] = (past, (latest / past - 1) * 100, past_date)
     if not drops:
         raise DataError(
             f"[{code}] Not enough NAV history for any window in {sorted(windows)}"
@@ -263,7 +265,7 @@ def process_scheme(cfg, state):
         name,
         latest,
         latest_date,
-        {w: round(c, 2) for w, (_, c) in drops.items()},
+        {w: round(c, 2) for w, (_, c, _d) in drops.items()},
         thresholds,
         source,
     )
@@ -304,8 +306,9 @@ def process_scheme(cfg, state):
             log.warning("[%s] Bad date in state (%r), ignoring cooldown.", code, last)
 
     lines = [
-        f"{w}-day: {past:.4f} -> {latest:.4f} ({c:.1f}%, threshold {thresholds[w]:.1f}%)"
-        for w, (past, c) in hits.items()
+        f"{w}-day: {past:.4f} ({past_date}) -> {latest:.4f} ({latest_date}) | "
+        f"{c:+.1f}% (threshold {thresholds[w]:.1f}%)"
+        for w, (past, c, past_date) in hits.items()
     ]
     msg = (
         f"Dip alert: {result['name']}\n"
@@ -330,19 +333,19 @@ def build_summary(results):
         label = STATUS_LABEL[r["status"]]
         if r["note"]:
             label += f" ({r['note']})"
-        changes = " | ".join(
-            f"{w}d {c:.1f}% (thr {r['thresholds'][w]:.1f}%)"
-            for w, (_, c) in r["drops"].items()
-        )
+        window_lines = [
+            f"{w}d: {past:.4f} ({past_date}) -> {c:+.1f}% (thr {r['thresholds'][w]:.1f}%)"
+            for w, (past, c, past_date) in r["drops"].items()
+        ]
         if r["skipped"]:
-            changes += " | n/a (short history): " + ", ".join(
-                f"{w}d" for w in r["skipped"]
+            window_lines.append(
+                "n/a (short history): " + ", ".join(f"{w}d" for w in r["skipped"])
             )
         lines += [
             "",
             f"{r['name']}: {label}",
             f"NAV {r['latest']:.4f} ({r['latest_date']}) | thr from {r['source']}",
-            changes,
+            *window_lines,
         ]
     return "\n".join(lines)
 
