@@ -11,14 +11,22 @@ on:
         default: "30"
       windows:
         description: "Windows in days, comma separated"
-        default: "7,15,30,60,90,180,365"
+        default: "60,90,180,365"
       code:
         description: "One scheme code (leave empty for all funds in schemes.json)"
         required: false
         default: ""
+      apply:
+        description: "Write the suggested thresholds into schemes.json and commit it"
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write             # only used when "apply" is ticked
+
+concurrency:
+  group: mf-state             # shared with the alert workflow, avoids push conflicts
+  cancel-in-progress: false
 
 jobs:
   backtest:
@@ -41,9 +49,11 @@ jobs:
           COOLDOWN: ${{ inputs.cooldown }}
           WINDOWS: ${{ inputs.windows }}
           CODE: ${{ inputs.code }}
+          APPLY: ${{ inputs.apply }}
         run: |
           ARGS="--target $TARGET --cooldown $COOLDOWN --windows $WINDOWS --telegram"
           if [ -n "$CODE" ]; then ARGS="$ARGS --code $CODE"; fi
+          if [ "$APPLY" = "true" ]; then ARGS="$ARGS --apply"; fi
           python backtest_thresholds.py $ARGS
 
       - name: Keep results file
@@ -53,3 +63,11 @@ jobs:
           name: suggested-thresholds
           path: suggested_thresholds.json
           if-no-files-found: ignore
+
+      - name: Commit updated schemes.json
+        if: ${{ inputs.apply }}
+        run: |
+          git config user.name "alert-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add schemes.json
+          git diff --cached --quiet && echo "No changes to commit" || (git commit -m "apply backtest thresholds" && git push)
