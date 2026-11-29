@@ -45,7 +45,7 @@ def _env_threshold(default=-5.0):
 
 DEFAULT_THRESHOLD = _env_threshold()
 DEFAULT_COOLDOWN_DAYS = 15
-WINDOWS = (7, 15, 30)
+WINDOWS = (7, 15, 30, 60, 90, 180, 360)
 RETRIES = 3
 BACKOFF_SECONDS = 5
 TELEGRAM_LIMIT = 3500  # Telegram max is 4096 chars; stay well under
