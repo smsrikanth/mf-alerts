@@ -1,0 +1,82 @@
+{
+    "thresholds": [
+        {
+            "trigger": 5,
+            "rearm_below": 3
+        },
+        {
+            "trigger": 10,
+            "rearm_below": 7
+        },
+        {
+            "trigger": 15,
+            "rearm_below": 11
+        },
+        {
+            "trigger": 20,
+            "rearm_below": 15
+        },
+        {
+            "trigger": 25,
+            "rearm_below": 20
+        },
+        {
+            "trigger": 30,
+            "rearm_below": 25
+        },
+        {
+            "trigger": 35,
+            "rearm_below": 30
+        },
+        {
+            "trigger": 40,
+            "rearm_below": 35
+        }
+    ],
+    "schemes": [
+        {
+            "label": "Edelweiss Mid Cap",
+            "scheme_code": "140228"
+        },
+        {
+            "label": "Parag Parikh Flexi Cap",
+            "scheme_code": "122639"
+        },
+        {
+            "label": "WhiteOak Midcap",
+            "scheme_code": "150584"
+        },
+        {
+            "label": "Invesco Small Cap",
+            "scheme_code": "145137"
+        },
+        {
+            "label": "Bandhan Small Cap",
+            "scheme_code": "147946"
+        },
+        {
+            "label": "Edelweiss Gold and Silver FoF",
+            "scheme_code": "150581"
+        },
+        {
+            "label": "Zerodha Case MultiAsset Passive FoF",
+            "scheme_code": "153757"
+        },
+        {
+            "label": "Motilal Oswal Arbitrage Fund",
+            "scheme_code": "153187"
+        },
+        {
+            "label": "Edelweiss Nifty Next 50 Fund",
+            "scheme_code": "150899"
+        },
+        {
+            "label": "Axis Liquid Fund",
+            "scheme_code": "120389"
+        },
+        {
+            "label": "HDFC Flexi Cap Fund",
+            "scheme_code": "118955"
+        }
+    ]
+}
