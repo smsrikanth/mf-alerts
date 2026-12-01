@@ -107,16 +107,31 @@ def fetch_nav_history(
     scheme_code: int,
 ) -> tuple[str, list[NavPoint]]:
     url = f"{MFAPI_BASE_URL}/{scheme_code}"
+    print(url)
 
     response = requests.get(
         url,
-        headers={"User-Agent": "mutual-fund-dip-alert/1.0"},
+        headers={
+            "User-Agent": "mutual-fund-dip-alert/1.0",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+        timeout=HTTP_TIMEOUT_SECONDS,
+    )
+    latest_nav = requests.get(
+        url=f"{url}/latest",
+        headers={
+            "User-Agent": "mutual-fund-dip-alert/1.0",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
         timeout=HTTP_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
-
+    latest_nav_json = latest_nav.json()
     payload = response.json()
-
     if payload.get("status") != "SUCCESS":
         raise RuntimeError(f"MFAPI did not return SUCCESS for scheme {scheme_code}")
 
@@ -124,10 +139,11 @@ def fetch_nav_history(
     scheme_name = (
         metadata.get("scheme_name") or metadata.get("schemeName") or str(scheme_code)
     )
-
+    nav_data = payload.get("data") or []
+    nav_data.insert(0, latest_nav_json.get("data")[0])
     nav_history: list[NavPoint] = []
 
-    for item in payload.get("data") or []:
+    for item in nav_data:
         try:
             nav_date = datetime.strptime(
                 item["date"],
@@ -154,6 +170,9 @@ def fetch_nav_history(
 
     # MFAPI normally returns newest first.
     # The replay algorithm requires oldest first.
+
+    nav_history = list(set(nav_history))
+    print(nav_history[:5])
     nav_history.sort(key=lambda point: point.date)
 
     if len(nav_history) < 2:
@@ -278,7 +297,7 @@ def analyse_scheme(
     rules: list[ThresholdRule],
 ) -> SchemeResult:
     scheme_name, nav_history = fetch_nav_history(scheme_code)
-
+    print(nav_history[0])
     (
         latest_state,
         previous_drawdown,
