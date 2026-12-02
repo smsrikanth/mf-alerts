@@ -77,6 +77,28 @@
         {
             "label": "HDFC Flexi Cap Fund",
             "scheme_code": "118955"
-        }
+        },
+        
+        {
+            "label": "Bandhan large and midcap Fund",
+            "scheme_code": "118419"
+        },
+        {
+            "label": "Zerodha Case Gold ETF FoF",
+            "scheme_code": "153011"
+        },
+        {
+            "label": "Nippon India Index Fund",
+            "scheme_code": "118741"
+        },
+        
+        {
+            "label": "Motila Midcap Fund",
+            "scheme_code": "127042"
+        },
+        {
+            "label": "Quant SmallCap Fund",
+            "scheme_code": "120828"
+        },
     ]
 }
